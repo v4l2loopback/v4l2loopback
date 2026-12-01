@@ -2645,8 +2645,7 @@ static int allocate_buffers(struct v4l2_loopback_device *dev,
 		free_buffers(dev);
 	}
 
-	/* FIXME: set buffers to 0 */
-	dev->image = vmalloc(image_size);
+	dev->image = vzalloc(image_size);
 	if (dev->image == NULL) {
 		dev->buffer_size = dev->image_size = 0;
 		return -ENOMEM;
