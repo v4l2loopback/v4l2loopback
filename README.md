@@ -297,6 +297,11 @@ In this case you should be able to simply do (as root):
     # apt-get install v4l2loopback-source module-assistant
     # module-assistant auto-install v4l2loopback-source
 
+openSUSE provides the module as a kernel module package for the default
+kernel, with the `v4l2loopback-ctl` utility in a separate package:
+
+    # zypper install v4l2loopback-kmp-default v4l2loopback-utils
+
 # DKMS
 The *Dynamic Kernel Module Support framework* (DKMS) is designed to allow
 individual kernel modules to be upgraded without changing the whole kernel.
@@ -321,6 +326,7 @@ dkms install -m v4l2loopback -v ${version}
 | distribution       | dependencies          |
 |--------------------|-----------------------|
 | Fedora,...         | gcc kernel-devel dkms |
+| openSUSE           | kernel-devel dkms     |
 | Debian, Ubuntu,... | dkms                  |
 
 _Note_: Using this method will _NOT_ install the `v4l2loopback-ctl` tool; do so manually via
@@ -352,7 +358,7 @@ specified on the command line.
 If your system boots with an initial ramdisk, which is the case for most
 modern distributions, you need to update this ramdisk with the settings above,
 before they take effect at boot time. In Ubuntu, this image is updated with
-`sudo update-initramfs`. The equivalent on Fedora is `sudo dracut -f`.
+`sudo update-initramfs`. The equivalent on Fedora and openSUSE is `sudo dracut -f`.
 
 
 # DOWNLOAD
