@@ -2019,7 +2019,10 @@ static int vidioc_dqbuf(struct file *file, void *fh, struct v4l2_buffer *buf)
 	int index;
 	struct v4l2l_buffer *bufd;
 
-	if (buf->memory != V4L2_MEMORY_MMAP)
+	/* videobuf2 does not check 'memory' on DQBUF, and some applications
+	 * (e.g. Tencent Meeting) leave it zeroed; accept that like vb2 does.
+	 * The returned buffer always has memory=V4L2_MEMORY_MMAP filled in. */
+	if (buf->memory != V4L2_MEMORY_MMAP && buf->memory != 0)
 		return -EINVAL;
 	if (opener->format_token & V4L2L_TOKEN_TIMEOUT) {
 		*buf = dev->timeout_buffer.buffer;
