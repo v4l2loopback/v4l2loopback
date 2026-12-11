@@ -62,7 +62,22 @@
 #define file_to_opener(ptr) \
 	container_of(file_to_v4l2_fh(ptr), struct v4l2_loopback_opener, fh)
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 18, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+#define V4L2L_FH_FROM_FILE
+#elif defined(RHEL_RELEASE_CODE)
+/*
+ * RHEL 9.9 and 10.2 backport the 6.18 file-handle changes, from kernels
+ * 5.14.0-717.el9 and 6.12.0-177.el10 (RHEL-162130 on 9). Earlier CentOS
+ * Stream kernels report the same release without them and do not build.
+ */
+#if (RHEL_RELEASE_CODE >= RHEL_RELEASE_VERSION(9, 9) &&  \
+     RHEL_RELEASE_CODE < RHEL_RELEASE_VERSION(10, 0)) || \
+	RHEL_RELEASE_CODE >= RHEL_RELEASE_VERSION(10, 2)
+#define V4L2L_FH_FROM_FILE
+#endif
+#endif
+
+#ifndef V4L2L_FH_FROM_FILE
 #define v4l2l_f_to_opener(_file, _fh) fh_to_opener(_fh)
 #define v4l2_fh_add(_fh, _file) v4l2_fh_add(_fh)
 #define v4l2_fh_del(_fh, _file) v4l2_fh_del(_fh)
