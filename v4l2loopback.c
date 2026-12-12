@@ -1922,7 +1922,8 @@ static int vidioc_qbuf(struct file *file, void *fh, struct v4l2_buffer *buf)
 				bufd->buffer.bytesused = buf->bytesused;
 			}
 		} else {
-			bufd->buffer.bytesused = buf->bytesused;
+			bufd->buffer.bytesused =
+				min(buf->bytesused, bufd->buffer.length);
 		}
 		bufd->buffer.sequence = dev->write_position;
 		set_queued(bufd->buffer.flags);
