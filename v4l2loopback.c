@@ -2365,18 +2365,35 @@ static unsigned int v4l2_loopback_poll(struct file *file,
  * writers are limited by means of setting writer field */
 static int v4l2_loopback_open(struct file *file)
 {
+	struct v4l2loopback_private *priv;
 	struct v4l2_loopback_device *dev;
 	struct v4l2_loopback_opener *opener;
+	int err;
 
-	dev = v4l2loopback_getdevice(file);
-	if (dev->open_count.counter >= dev->max_openers)
-		return -EBUSY;
 	/* kfree on close */
 	opener = kzalloc(sizeof(*opener), GFP_KERNEL);
 	if (opener == NULL)
 		return -ENOMEM;
 
+	/* V4L2LOOPBACK_CTL_REMOVE only frees a device with no openers, and
+	 * checks this while holding v4l2loopback_ctl_mutex: look the device up
+	 * and count ourselves as an opener under the same lock */
+	err = mutex_lock_killable(&v4l2loopback_ctl_mutex);
+	if (err)
+		goto out_free;
+	priv = video_drvdata(file);
+	dev = priv ? idr_find(&v4l2loopback_index_idr, priv->device_nr) : NULL;
+	if (!dev) {
+		err = -ENODEV;
+		goto out_unlock;
+	}
+	if (dev->open_count.counter >= dev->max_openers) {
+		err = -EBUSY;
+		goto out_unlock;
+	}
 	atomic_inc(&dev->open_count);
+	mutex_unlock(&v4l2loopback_ctl_mutex);
+
 	if (dev->timeout_image_io && dev->format_tokens & V4L2L_TOKEN_TIMEOUT)
 		/* will clear timeout_image_io once buffer set acquired */
 		opener->io_method = V4L2L_IO_TIMEOUT;
@@ -2388,6 +2405,12 @@ static int v4l2_loopback_open(struct file *file)
 	dprintk("open() -> dev@%p with image@%p\n", dev,
 		dev ? dev->image : NULL);
 	return 0;
+
+out_unlock:
+	mutex_unlock(&v4l2loopback_ctl_mutex);
+out_free:
+	kfree(opener);
+	return err;
 }
 
 static int v4l2_loopback_close(struct file *file)
@@ -2424,7 +2447,10 @@ static int v4l2_loopback_close(struct file *file)
 		mutex_unlock(&dev->image_mutex);
 	}
 
-	if (atomic_dec_and_test(&dev->open_count)) {
+	/* once open_count drops to 0, V4L2LOOPBACK_CTL_REMOVE may free dev:
+	 * the last closer cleans up under v4l2loopback_ctl_mutex */
+	if (atomic_dec_and_mutex_lock(&dev->open_count,
+				      &v4l2loopback_ctl_mutex)) {
 		timer_delete_sync(&dev->sustain_timer);
 		timer_delete_sync(&dev->timeout_timer);
 		if (!dev->keep_format) {
@@ -2432,6 +2458,7 @@ static int v4l2_loopback_close(struct file *file)
 			free_buffers(dev);
 			mutex_unlock(&dev->image_mutex);
 		}
+		mutex_unlock(&v4l2loopback_ctl_mutex);
 	}
 
 	v4l2_fh_del(&opener->fh, file);
@@ -3055,13 +3082,18 @@ out_free_dev:
 static void v4l2_loopback_remove(struct v4l2_loopback_device *dev)
 {
 	int device_nr = v4l2loopback_get_vdev_nr(dev->vdev);
+	struct v4l2loopback_private *priv;
 	mutex_lock(&dev->image_mutex);
 	free_buffers(dev);
 	free_timeout_buffer(dev);
 	mutex_unlock(&dev->image_mutex);
 	v4l2loopback_remove_sysfs(dev->vdev);
 	v4l2_ctrl_handler_free(&dev->ctrl_handler);
-	kfree(video_get_drvdata(dev->vdev));
+	priv = video_get_drvdata(dev->vdev);
+	/* an open() waiting on v4l2loopback_ctl_mutex during the removal must
+	 * find no device once it gets the lock */
+	video_set_drvdata(dev->vdev, NULL);
+	kfree(priv);
 	video_unregister_device(dev->vdev);
 	v4l2_device_unregister(&dev->v4l2_dev);
 	idr_remove(&v4l2loopback_index_idr, device_nr);
