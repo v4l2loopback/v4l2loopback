@@ -530,6 +530,34 @@ static void pix_format_set_size(struct v4l2_pix_format *f,
 	}
 }
 
+/* Check the full 32-bit fields. Some V4L2 cores validate only the low
+ * byte of the encoding and quantization, or skip validation entirely.
+ */
+static void v4l2l_sanitize_colorimetry(struct v4l2_pix_format *pix)
+{
+	if (pix->colorspace == V4L2_COLORSPACE_DEFAULT ||
+	    pix->colorspace == V4L2_COLORSPACE_BT878 ||
+	    pix->colorspace > V4L2_COLORSPACE_DCI_P3)
+		pix->colorspace = V4L2_COLORSPACE_SRGB;
+	if (pix->quantization > V4L2_QUANTIZATION_LIM_RANGE)
+		pix->quantization = V4L2_QUANTIZATION_DEFAULT;
+	if (pix->xfer_func > V4L2_XFER_FUNC_SMPTE2084)
+		pix->xfer_func = V4L2_XFER_FUNC_DEFAULT;
+
+#ifdef V4L2_PIX_FMT_HSV24
+	/* hsv_enc and ycbcr_enc share a union. */
+	if (pix->pixelformat == V4L2_PIX_FMT_HSV24 ||
+	    pix->pixelformat == V4L2_PIX_FMT_HSV32) {
+		if (pix->hsv_enc != V4L2_HSV_ENC_180 &&
+		    pix->hsv_enc != V4L2_HSV_ENC_256)
+			pix->hsv_enc = V4L2_YCBCR_ENC_DEFAULT;
+		return;
+	}
+#endif
+	if (pix->ycbcr_enc > V4L2_YCBCR_ENC_SMPTE240M)
+		pix->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+}
+
 static int v4l2l_fill_format(struct v4l2_format *fmt, const u32 minwidth,
 			     const u32 maxwidth, const u32 minheight,
 			     const u32 maxheight)
@@ -590,9 +618,7 @@ static int v4l2l_fill_format(struct v4l2_format *fmt, const u32 minwidth,
 		if (!fmt->fmt.pix.sizeimage)
 			fmt->fmt.pix.sizeimage = sizeimage;
 
-		if ((fmt->fmt.pix.colorspace == V4L2_COLORSPACE_DEFAULT) ||
-		    (fmt->fmt.pix.colorspace > V4L2_COLORSPACE_DCI_P3))
-			fmt->fmt.pix.colorspace = V4L2_COLORSPACE_SRGB;
+		v4l2l_sanitize_colorimetry(&fmt->fmt.pix);
 		if (V4L2_FIELD_ANY == fmt->fmt.pix.field)
 			fmt->fmt.pix.field = V4L2_FIELD_NONE;
 	}
