@@ -14,6 +14,7 @@
  *
  */
 #include <linux/version.h>
+#include <linux/lockdep.h>
 #include <linux/vmalloc.h>
 #include <linux/mm.h>
 #include <linux/time.h>
@@ -388,8 +389,7 @@ struct v4l2_loopback_device {
 
 	/* synchronization between openers */
 	atomic_t open_count;
-	struct mutex image_mutex; /* mutex for allocating image(s) and
-				   * exchanging format tokens */
+	struct mutex image_mutex; /* image allocation, format and tokens */
 	spinlock_t lock; /* lock for the timeout and framerate timers */
 	spinlock_t list_lock; /* lock for the OUTPUT buffer queue */
 	wait_queue_head_t read_event;
@@ -1099,15 +1099,30 @@ static int vidioc_enum_fmt_vid(struct file *file, void *fh,
 	return 0;
 }
 
-/* Tests (or tries) the format.
- * Returns:
- * -   EINVAL if the buffer type or format is not supported
- */
-static int vidioc_try_fmt_vid(struct file *file, void *fh,
-			      struct v4l2_format *f)
+static int vidioc_g_fmt_vid(struct file *file, void *fh, struct v4l2_format *f)
 {
 	struct v4l2_loopback_device *dev = v4l2loopback_getdevice(file);
 	struct v4l2_loopback_opener *opener = v4l2l_f_to_opener(file, fh);
+	int result;
+
+	result = mutex_lock_killable(&dev->image_mutex);
+	if (result < 0)
+		return result;
+	result = check_buffer_capability(dev, opener, f->type);
+	if (!result)
+		f->fmt.pix = dev->pix_format;
+	mutex_unlock(&dev->image_mutex);
+	return result;
+}
+
+/* S_FMT must keep the format and its ownership stable from negotiation
+ * through token acquisition. TRY_FMT only needs a consistent snapshot.
+ */
+static int v4l2l_try_fmt_locked(struct v4l2_loopback_device *dev,
+				struct v4l2_loopback_opener *opener,
+				struct v4l2_format *f)
+{
+	lockdep_assert_held(&dev->image_mutex);
 
 	if (check_buffer_capability(dev, opener, f->type) < 0)
 		return -EINVAL;
@@ -1121,6 +1136,21 @@ static int vidioc_try_fmt_vid(struct file *file, void *fh,
 	return 0;
 }
 
+static int vidioc_try_fmt_vid(struct file *file, void *fh,
+			      struct v4l2_format *f)
+{
+	struct v4l2_loopback_device *dev = v4l2loopback_getdevice(file);
+	struct v4l2_loopback_opener *opener = v4l2l_f_to_opener(file, fh);
+	int result;
+
+	result = mutex_lock_killable(&dev->image_mutex);
+	if (result < 0)
+		return result;
+	result = v4l2l_try_fmt_locked(dev, opener, f);
+	mutex_unlock(&dev->image_mutex);
+	return result;
+}
+
 /* Sets new format. Fills 'f' argument with the requested or existing format.
  * Side-effect: buffers are allocated for the (returned) format.
  * Returns:
@@ -1132,24 +1162,27 @@ static int vidioc_s_fmt_vid(struct file *file, void *fh, struct v4l2_format *f)
 {
 	struct v4l2_loopback_device *dev = v4l2loopback_getdevice(file);
 	struct v4l2_loopback_opener *opener = v4l2l_f_to_opener(file, fh);
-	u32 token = opener->io_method == V4L2L_IO_TIMEOUT ?
-			    V4L2L_TOKEN_TIMEOUT :
-			    token_from_type(f->type);
+	u32 token;
 	int changed, result;
 	char buf[5];
-
-	result = vidioc_try_fmt_vid(file, fh, f);
-	if (result < 0)
-		return result;
-
-	if (opener->buffer_count > 0)
-		/* must free buffers before format can be set */
-		return -EBUSY;
 
 	result = mutex_lock_killable(&dev->image_mutex);
 	if (result < 0)
 		return result;
 
+	result = v4l2l_try_fmt_locked(dev, opener, f);
+	if (result < 0)
+		goto exit_s_fmt_unlock;
+
+	if (opener->buffer_count > 0) {
+		/* must free buffers before format can be set */
+		result = -EBUSY;
+		goto exit_s_fmt_unlock;
+	}
+
+	token = opener->io_method == V4L2L_IO_TIMEOUT ?
+			V4L2L_TOKEN_TIMEOUT :
+			token_from_type(f->type);
 	if (opener->format_token)
 		release_token(dev, opener, format);
 	if (!(dev->format_tokens & token)) {
@@ -1201,12 +1234,7 @@ static int vidioc_enum_fmt_cap(struct file *file, void *fh,
 
 static int vidioc_g_fmt_cap(struct file *file, void *fh, struct v4l2_format *f)
 {
-	struct v4l2_loopback_device *dev = v4l2loopback_getdevice(file);
-	struct v4l2_loopback_opener *opener = v4l2l_f_to_opener(file, fh);
-	if (check_buffer_capability(dev, opener, f->type) < 0)
-		return -EINVAL;
-	f->fmt.pix = dev->pix_format;
-	return 0;
+	return vidioc_g_fmt_vid(file, fh, f);
 }
 
 static int vidioc_try_fmt_cap(struct file *file, void *fh,
@@ -1232,19 +1260,7 @@ static int vidioc_enum_fmt_out(struct file *file, void *fh,
 
 static int vidioc_g_fmt_out(struct file *file, void *fh, struct v4l2_format *f)
 {
-	struct v4l2_loopback_device *dev = v4l2loopback_getdevice(file);
-	struct v4l2_loopback_opener *opener = v4l2l_f_to_opener(file, fh);
-	if (check_buffer_capability(dev, opener, f->type) < 0)
-		return -EINVAL;
-	/*
-	 * LATER: this should return the currently valid format
-	 * gstreamer doesn't like it, if this returns -EINVAL, as it
-	 * then concludes that there is _no_ valid format
-	 * CHECK whether this assumption is wrong,
-	 * or whether we have to always provide a valid format
-	 */
-	f->fmt.pix = dev->pix_format;
-	return 0;
+	return vidioc_g_fmt_vid(file, fh, f);
 }
 
 static int vidioc_try_fmt_out(struct file *file, void *fh,
@@ -1381,10 +1397,10 @@ static int v4l2loopback_set_ctrl(struct v4l2_loopback_device *dev, u32 id,
 	case CID_KEEP_FORMAT:
 		if (val < 0 || val > 1)
 			return -EINVAL;
-		dev->keep_format = val;
 		result = mutex_lock_killable(&dev->image_mutex);
 		if (result < 0)
 			return result;
+		dev->keep_format = val;
 		if (!dev->keep_format) {
 			if (has_no_owners(dev) && !any_mapped_buffer(dev))
 				free_buffers(dev);
@@ -1657,6 +1673,26 @@ exit_prepare_queue_unlock:
 /* forward declaration */
 static int vidioc_streamoff(struct file *file, void *fh,
 			    enum v4l2_buf_type type);
+
+/* REQBUFS(0) and close must stop streaming before giving up the format. */
+static int v4l2l_release_buffers_locked(struct file *file, void *fh,
+					enum v4l2_buf_type type)
+{
+	struct v4l2_loopback_device *dev = v4l2loopback_getdevice(file);
+	struct v4l2_loopback_opener *opener = v4l2l_f_to_opener(file, fh);
+	int result;
+
+	lockdep_assert_held(&dev->image_mutex);
+
+	result = vidioc_streamoff(file, fh, type);
+	opener->buffer_count = 0;
+	if (opener->format_token)
+		release_token(dev, opener, format);
+	if (has_no_owners(dev) && opener->io_method != V4L2L_IO_TIMEOUT)
+		dev->used_buffer_count = 0;
+	return result;
+}
+
 /* negotiate buffer type
  * only mmap streaming supported
  * called on VIDIOC_REQBUFS
@@ -1718,14 +1754,7 @@ static int vidioc_reqbufs(struct file *file, void *fh,
 			acquire_token(dev, opener, format, token);
 			opener->io_method = V4L2L_IO_MMAP;
 		}
-		result = vidioc_streamoff(file, fh, reqbuf->type);
-		opener->buffer_count = 0;
-		/* undocumented requirement - REQBUFS with count zero should
-		 * ALSO release lock on logical stream */
-		if (opener->format_token)
-			release_token(dev, opener, format);
-		if (has_no_owners(dev))
-			dev->used_buffer_count = 0;
+		result = v4l2l_release_buffers_locked(file, fh, reqbuf->type);
 		goto exit_reqbufs_unlock;
 	}
 
@@ -2395,32 +2424,19 @@ static int v4l2_loopback_close(struct file *file)
 	struct v4l2_loopback_device *dev = v4l2loopback_getdevice(file);
 	struct v4l2_loopback_opener *opener =
 		v4l2l_f_to_opener(file, file->private_data);
-	int result = 0;
+
 	dprintk("close() -> dev@%p with image@%p\n", dev,
 		dev ? dev->image : NULL);
 
 	if (opener->format_token) {
-		struct v4l2_requestbuffers reqbuf = {
-			.count = 0, .memory = V4L2_MEMORY_MMAP, .type = 0
-		};
-		switch (opener->format_token) {
-		case V4L2L_TOKEN_CAPTURE:
-			reqbuf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-			break;
-		case V4L2L_TOKEN_OUTPUT:
-		case V4L2L_TOKEN_TIMEOUT:
-			reqbuf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
-			break;
-		}
-		if (reqbuf.type)
-			result = vidioc_reqbufs(file, file->private_data,
-						&reqbuf);
-		if (result < 0)
-			dprintk("failed to free buffers REQBUFS(count=0) "
-				" returned %d\n",
-				result);
+		enum v4l2_buf_type type =
+			has_capture_token(opener->format_token) ?
+				V4L2_BUF_TYPE_VIDEO_CAPTURE :
+				V4L2_BUF_TYPE_VIDEO_OUTPUT;
+
+		/* A fatal signal must not interrupt stream cleanup. */
 		mutex_lock(&dev->image_mutex);
-		release_token(dev, opener, format);
+		v4l2l_release_buffers_locked(file, file->private_data, type);
 		mutex_unlock(&dev->image_mutex);
 	}
 
