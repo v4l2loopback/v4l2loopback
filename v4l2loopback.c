@@ -1673,6 +1673,26 @@ exit_prepare_queue_unlock:
 /* forward declaration */
 static int vidioc_streamoff(struct file *file, void *fh,
 			    enum v4l2_buf_type type);
+
+/* REQBUFS(0) and close must stop streaming before giving up the format. */
+static int v4l2l_release_buffers_locked(struct file *file, void *fh,
+					enum v4l2_buf_type type)
+{
+	struct v4l2_loopback_device *dev = v4l2loopback_getdevice(file);
+	struct v4l2_loopback_opener *opener = v4l2l_f_to_opener(file, fh);
+	int result;
+
+	lockdep_assert_held(&dev->image_mutex);
+
+	result = vidioc_streamoff(file, fh, type);
+	opener->buffer_count = 0;
+	if (opener->format_token)
+		release_token(dev, opener, format);
+	if (has_no_owners(dev) && opener->io_method != V4L2L_IO_TIMEOUT)
+		dev->used_buffer_count = 0;
+	return result;
+}
+
 /* negotiate buffer type
  * only mmap streaming supported
  * called on VIDIOC_REQBUFS
@@ -1734,14 +1754,7 @@ static int vidioc_reqbufs(struct file *file, void *fh,
 			acquire_token(dev, opener, format, token);
 			opener->io_method = V4L2L_IO_MMAP;
 		}
-		result = vidioc_streamoff(file, fh, reqbuf->type);
-		opener->buffer_count = 0;
-		/* undocumented requirement - REQBUFS with count zero should
-		 * ALSO release lock on logical stream */
-		if (opener->format_token)
-			release_token(dev, opener, format);
-		if (has_no_owners(dev))
-			dev->used_buffer_count = 0;
+		result = v4l2l_release_buffers_locked(file, fh, reqbuf->type);
 		goto exit_reqbufs_unlock;
 	}
 
@@ -2411,32 +2424,19 @@ static int v4l2_loopback_close(struct file *file)
 	struct v4l2_loopback_device *dev = v4l2loopback_getdevice(file);
 	struct v4l2_loopback_opener *opener =
 		v4l2l_f_to_opener(file, file->private_data);
-	int result = 0;
+
 	dprintk("close() -> dev@%p with image@%p\n", dev,
 		dev ? dev->image : NULL);
 
 	if (opener->format_token) {
-		struct v4l2_requestbuffers reqbuf = {
-			.count = 0, .memory = V4L2_MEMORY_MMAP, .type = 0
-		};
-		switch (opener->format_token) {
-		case V4L2L_TOKEN_CAPTURE:
-			reqbuf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-			break;
-		case V4L2L_TOKEN_OUTPUT:
-		case V4L2L_TOKEN_TIMEOUT:
-			reqbuf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
-			break;
-		}
-		if (reqbuf.type)
-			result = vidioc_reqbufs(file, file->private_data,
-						&reqbuf);
-		if (result < 0)
-			dprintk("failed to free buffers REQBUFS(count=0) "
-				" returned %d\n",
-				result);
+		enum v4l2_buf_type type =
+			has_capture_token(opener->format_token) ?
+				V4L2_BUF_TYPE_VIDEO_CAPTURE :
+				V4L2_BUF_TYPE_VIDEO_OUTPUT;
+
+		/* A fatal signal must not interrupt stream cleanup. */
 		mutex_lock(&dev->image_mutex);
-		release_token(dev, opener, format);
+		v4l2l_release_buffers_locked(file, file->private_data, type);
 		mutex_unlock(&dev->image_mutex);
 	}
 
