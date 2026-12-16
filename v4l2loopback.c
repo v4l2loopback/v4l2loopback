@@ -1173,7 +1173,7 @@ static int vidioc_s_fmt_vid(struct file *file, void *fh, struct v4l2_format *f)
 		if (result < 0)
 			goto exit_s_fmt_free;
 	}
-	if (changed) {
+	if (changed || has_no_owners(dev)) {
 		dev->pix_format = f->fmt.pix;
 		dev->pix_format_has_valid_sizeimage =
 			v4l2l_pix_format_has_valid_sizeimage(f);
