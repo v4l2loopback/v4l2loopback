@@ -2,6 +2,7 @@
 /* Run on an idle loopback output with keep_format disabled. */
 
 #include <err.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <linux/videodev2.h>
 #include <string.h>
@@ -9,16 +10,18 @@
 #include <unistd.h>
 
 static void check_format(const char *op, const struct v4l2_pix_format *got,
-			const struct v4l2_pix_format *want)
+			 const struct v4l2_pix_format *want)
 {
 	if (got->width != want->width || got->height != want->height ||
 	    got->pixelformat != want->pixelformat)
-		errx(1, "%s: unexpected layout, check keep_format and other users",
+		errx(1,
+		     "%s: unexpected layout, check keep_format and other users",
 		     op);
 	if (got->colorspace != want->colorspace ||
 	    got->ycbcr_enc != want->ycbcr_enc ||
 	    got->quantization != want->quantization)
-		errx(1, "%s: got colorspace/encoding/range %u/%u/%u, expected %u/%u/%u",
+		errx(1,
+		     "%s: got colorspace/encoding/range %u/%u/%u, expected %u/%u/%u",
 		     op, got->colorspace, got->ycbcr_enc, got->quantization,
 		     want->colorspace, want->ycbcr_enc, want->quantization);
 #ifdef V4L2_MAP_XFER_FUNC_DEFAULT
@@ -39,7 +42,7 @@ static void test_format(int fd, const struct v4l2_pix_format *request,
 		err(1, "VIDIOC_TRY_FMT");
 	check_format("TRY_FMT", &fmt.fmt.pix, want);
 
-	/* Give S_FMT the original invalid values. */
+	/* Give S_FMT the original request, even if TRY_FMT corrected it. */
 	fmt.fmt.pix = *request;
 	if (ioctl(fd, VIDIOC_S_FMT, &fmt) < 0)
 		err(1, "VIDIOC_S_FMT");
@@ -48,6 +51,40 @@ static void test_format(int fd, const struct v4l2_pix_format *request,
 		err(1, "VIDIOC_G_FMT");
 	check_format("G_FMT", &readback.fmt.pix, want);
 }
+
+#ifdef V4L2_PIX_FMT_HSV24
+static void test_hsv(int fd, struct v4l2_pix_format pix, unsigned int fourcc)
+{
+	struct v4l2_format probe = { .type = V4L2_BUF_TYPE_VIDEO_OUTPUT };
+	struct v4l2_pix_format invalid;
+
+	/* Older kernels may lack support for this pixel format. */
+	pix.pixelformat = fourcc;
+	pix.hsv_enc = V4L2_HSV_ENC_180;
+	probe.fmt.pix = pix;
+	if (ioctl(fd, VIDIOC_TRY_FMT, &probe) < 0) {
+		if (errno != EINVAL)
+			err(1, "VIDIOC_TRY_FMT");
+		warnx("Skipping unsupported HSV format %#x", fourcc);
+		return;
+	}
+
+	test_format(fd, &pix, &pix);
+	pix.width = 320;
+	pix.hsv_enc = V4L2_HSV_ENC_256;
+	test_format(fd, &pix, &pix);
+
+	pix.width = 640;
+	pix.hsv_enc = V4L2_YCBCR_ENC_DEFAULT;
+	invalid = pix;
+	invalid.hsv_enc = V4L2_HSV_ENC_180 | 0x100;
+	test_format(fd, &invalid, &pix);
+	pix.width = 320;
+	invalid = pix;
+	invalid.ycbcr_enc = V4L2_YCBCR_ENC_601;
+	test_format(fd, &invalid, &pix);
+}
+#endif
 
 int main(int argc, char **argv)
 {
@@ -105,6 +142,16 @@ int main(int argc, char **argv)
 	invalid = pix;
 	invalid.ycbcr_enc = V4L2_YCBCR_ENC_709 | 0x100;
 	test_format(fd, &invalid, &pix);
+
+#ifdef V4L2_PIX_FMT_HSV24
+	/* YUYV and HSV share the encoding field, but not its valid values. */
+	pix.width = 480;
+	invalid = pix;
+	invalid.hsv_enc = V4L2_HSV_ENC_180;
+	test_format(fd, &invalid, &pix);
+	test_hsv(fd, pix, V4L2_PIX_FMT_HSV24);
+	test_hsv(fd, pix, V4L2_PIX_FMT_HSV32);
+#endif
 	close(fd);
 	return 0;
 }
