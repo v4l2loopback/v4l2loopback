@@ -11,4 +11,6 @@ v4l2loopback.mod
 v4l2loopback.mod.c
 v4l2loopback.mod.o
 v4l2loopback.o
+.module-common.o
+*.o
 .clang-format
