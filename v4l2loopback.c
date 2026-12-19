@@ -62,7 +62,12 @@
 #define file_to_opener(ptr) \
 	container_of(file_to_v4l2_fh(ptr), struct v4l2_loopback_opener, fh)
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 18, 0)
+/*
+ * RHEL 10.3+ backports the 6.18 v4l2_fh API (fh + file arguments) onto its
+ * 6.12 kernel, so the version check alone is not enough there.
+ */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 18, 0) && \
+	!(defined(RHEL_MAJOR) && RHEL_MAJOR >= 10)
 #define v4l2l_f_to_opener(_file, _fh) fh_to_opener(_fh)
 #define v4l2_fh_add(_fh, _file) v4l2_fh_add(_fh)
 #define v4l2_fh_del(_fh, _file) v4l2_fh_del(_fh)
@@ -397,6 +402,10 @@ struct v4l2_loopback_device {
 			    * timeout buffers */
 	u32 stream_tokens; /* tokens to 'start' OUTPUT, CAPTURE, or timeout
 			    * stream */
+	/* CAPTURE claims are shared by any number of readers, so the token
+	 * bits alone cannot tell how many of them are active */
+	u32 capture_format_owners; /* openers sharing the CAPTURE buffer set */
+	u32 capture_stream_owners; /* openers streaming CAPTURE */
 
 	/* sustain framerate */
 	struct timer_list sustain_timer;
@@ -482,6 +491,45 @@ struct v4l2l_format {
 	(~((dev)->format_tokens ^ (opener)->format_token) & V4L2L_TOKEN_MASK)
 #define need_timeout_buffer(dev, token) \
 	((dev)->timeout_jiffies > 0 || (token) & V4L2L_TOKEN_TIMEOUT)
+
+/* CAPTURE claims are shared between readers: one producer fills a single
+ * buffer set and any number of consumers may read it, each with its own read
+ * position.  OUTPUT and timeout claims stay exclusive, so a device still has
+ * exactly one producer. */
+static void capture_format_acquire(struct v4l2_loopback_device *dev,
+				   struct v4l2_loopback_opener *opener)
+{
+	if (opener->format_token & V4L2L_TOKEN_CAPTURE)
+		return;
+	opener->format_token |= V4L2L_TOKEN_CAPTURE;
+	++dev->capture_format_owners;
+	dev->format_tokens &= ~V4L2L_TOKEN_CAPTURE;
+}
+
+static void capture_format_drop(struct v4l2_loopback_device *dev,
+				struct v4l2_loopback_opener *opener)
+{
+	opener->format_token &= ~V4L2L_TOKEN_CAPTURE;
+	if (dev->capture_format_owners > 0)
+		--dev->capture_format_owners;
+	/* the buffer set becomes available again once the last reader is gone */
+	if (!dev->capture_format_owners)
+		dev->format_tokens |= V4L2L_TOKEN_CAPTURE;
+}
+
+/* drop every claim (shared or exclusive) that an opener holds on the format */
+static void release_format_claim(struct v4l2_loopback_device *dev,
+				 struct v4l2_loopback_opener *opener)
+{
+	bool capture = opener->format_token & V4L2L_TOKEN_CAPTURE;
+
+	if (capture)
+		opener->format_token &= ~V4L2L_TOKEN_CAPTURE;
+	if (opener->format_token)
+		release_token(dev, opener, format); /* OUTPUT / timeout */
+	if (capture)
+		capture_format_drop(dev, opener);
+}
 
 static const unsigned int FORMATS = ARRAY_SIZE(formats);
 
@@ -1150,9 +1198,21 @@ static int vidioc_s_fmt_vid(struct file *file, void *fh, struct v4l2_format *f)
 	if (result < 0)
 		return result;
 
-	if (opener->format_token)
-		release_token(dev, opener, format);
-	if (!(dev->format_tokens & token)) {
+	if (opener->format_token) {
+		if (token == V4L2L_TOKEN_CAPTURE) {
+			/* CAPTURE is shared, so keep our claim; only an
+			 * exclusive (output/timeout) claim is dropped */
+			u32 keep = opener->format_token & V4L2L_TOKEN_CAPTURE;
+
+			opener->format_token &= ~keep;
+			if (opener->format_token)
+				release_token(dev, opener, format);
+			opener->format_token = keep;
+		} else {
+			release_format_claim(dev, opener);
+		}
+	}
+	if (token != V4L2L_TOKEN_CAPTURE && !(dev->format_tokens & token)) {
 		result = -EBUSY;
 		goto exit_s_fmt_unlock;
 	}
@@ -1178,7 +1238,10 @@ static int vidioc_s_fmt_vid(struct file *file, void *fh, struct v4l2_format *f)
 		dev->pix_format_has_valid_sizeimage =
 			v4l2l_pix_format_has_valid_sizeimage(f);
 	}
-	acquire_token(dev, opener, format, token);
+	if (token == V4L2L_TOKEN_CAPTURE)
+		capture_format_acquire(dev, opener);
+	else
+		acquire_token(dev, opener, format, token);
 	if (opener->io_method == V4L2L_IO_TIMEOUT)
 		dev->timeout_image_io = 0;
 	goto exit_s_fmt_unlock;
@@ -1670,6 +1733,7 @@ static int vidioc_reqbufs(struct file *file, void *fh,
 			    V4L2L_TOKEN_TIMEOUT :
 			    token_from_type(reqbuf->type);
 	u32 req_count = reqbuf->count;
+	bool joining_capture = false;
 	int result = 0;
 
 	dprintk("REQBUFS(memory=%u, req_count=%u) and device-bufs=%u/%u "
@@ -1714,7 +1778,9 @@ static int vidioc_reqbufs(struct file *file, void *fh,
 	MARK();
 	/* CASE count is zero: streamoff, free buffers, release their token */
 	if (req_count == 0) {
-		if (dev->format_tokens & token) {
+		if (token == V4L2L_TOKEN_CAPTURE)
+			capture_format_acquire(dev, opener);
+		else if (dev->format_tokens & token) {
 			acquire_token(dev, opener, format, token);
 			opener->io_method = V4L2L_IO_MMAP;
 		}
@@ -1723,7 +1789,7 @@ static int vidioc_reqbufs(struct file *file, void *fh,
 		/* undocumented requirement - REQBUFS with count zero should
 		 * ALSO release lock on logical stream */
 		if (opener->format_token)
-			release_token(dev, opener, format);
+			release_format_claim(dev, opener);
 		if (has_no_owners(dev))
 			dev->used_buffer_count = 0;
 		goto exit_reqbufs_unlock;
@@ -1734,9 +1800,14 @@ static int vidioc_reqbufs(struct file *file, void *fh,
 	switch (reqbuf->type) {
 	case V4L2_BUF_TYPE_VIDEO_CAPTURE:
 	case V4L2_BUF_TYPE_VIDEO_OUTPUT:
+		if (token == V4L2L_TOKEN_CAPTURE)
+			/* CAPTURE is shared: many consumers may read the same
+			 * frames, so it is not an exclusive resource */
+			break;
 		if (!(dev->format_tokens & token ||
 		      opener->format_token & token))
-			/* only exclusive ownership for each stream */
+			/* OUTPUT (and the timeout buffer set) stays exclusive:
+			 * exactly one producer */
 			result = -EBUSY;
 		break;
 	default:
@@ -1744,6 +1815,10 @@ static int vidioc_reqbufs(struct file *file, void *fh,
 	}
 	if (result < 0)
 		goto exit_reqbufs_unlock;
+
+	/* a reader that attaches to a buffer set which is already in use must
+	 * not reset the queue that the producer and the other readers rely on */
+	joining_capture = token == V4L2L_TOKEN_CAPTURE && dev->used_buffer_count > 0;
 
 	if (has_other_owners(opener, dev) && dev->used_buffer_count > 0) {
 		/* allow 'allocation' of existing number of buffers */
@@ -1766,7 +1841,10 @@ static int vidioc_reqbufs(struct file *file, void *fh,
 		if (result < 0)
 			goto exit_reqbufs_unlock;
 	}
-	acquire_token(dev, opener, format, token);
+	if (token == V4L2L_TOKEN_CAPTURE)
+		capture_format_acquire(dev, opener);
+	else
+		acquire_token(dev, opener, format, token);
 
 	MARK();
 	switch (opener->io_method) {
@@ -1776,8 +1854,11 @@ static int vidioc_reqbufs(struct file *file, void *fh,
 		break;
 	default:
 		opener->io_method = V4L2L_IO_MMAP;
-		prepare_buffer_queue(dev, req_count);
-		dev->used_buffer_count = opener->buffer_count = req_count;
+		if (!joining_capture) {
+			prepare_buffer_queue(dev, req_count);
+			dev->used_buffer_count = req_count;
+		}
+		opener->buffer_count = req_count;
 	}
 exit_reqbufs_unlock:
 	mutex_unlock(&dev->image_mutex);
@@ -2087,8 +2168,12 @@ static int vidioc_streamon(struct file *file, void *fh, enum v4l2_buf_type type)
 	case V4L2_BUF_TYPE_VIDEO_CAPTURE:
 		if (has_output_token(dev->stream_tokens) && !dev->keep_format)
 			return -EIO;
-		if (dev->stream_tokens & token) {
-			acquire_token(dev, opener, stream, token);
+		if (!(opener->stream_token & token)) {
+			/* CAPTURE streams are shared: one frame is handed to
+			 * every reader, so just count the active readers */
+			opener->stream_token |= token;
+			++dev->capture_stream_owners;
+			dev->stream_tokens &= ~token;
 			client_usage_queue_event(dev->vdev);
 		}
 		return 0;
@@ -2138,7 +2223,11 @@ static int vidioc_streamoff(struct file *file, void *fh,
 		return 0;
 	case V4L2_BUF_TYPE_VIDEO_CAPTURE:
 		if (opener->stream_token & token) {
-			release_token(dev, opener, stream);
+			opener->stream_token &= ~token;
+			if (dev->capture_stream_owners > 0)
+				--dev->capture_stream_owners;
+			if (!dev->capture_stream_owners)
+				dev->stream_tokens |= token;
 			client_usage_queue_event(dev->vdev);
 		}
 		return 0;
@@ -2173,7 +2262,7 @@ static void client_usage_queue_event(struct video_device *vdev)
 	memset(&ev, 0, sizeof(ev));
 	ev.type = V4L2_EVENT_PRI_CLIENT_USAGE;
 	((struct v4l2_event_client_usage *)&ev.u)->count =
-		!has_capture_token(dev->stream_tokens);
+		dev->capture_stream_owners;
 
 	v4l2_event_queue(vdev, &ev);
 }
@@ -2420,7 +2509,7 @@ static int v4l2_loopback_close(struct file *file)
 				" returned %d\n",
 				result);
 		mutex_lock(&dev->image_mutex);
-		release_token(dev, opener, format);
+		release_format_claim(dev, opener);
 		mutex_unlock(&dev->image_mutex);
 	}
 
@@ -2460,7 +2549,10 @@ static int start_fileio(struct file *file, void *fh, enum v4l2_buf_type type)
 		return 0;
 
 	/* otherwise attempt to acquire stream token and assign IO method */
-	if (!(dev->stream_tokens & token) || opener->io_method != V4L2L_IO_NONE)
+	if (opener->io_method != V4L2L_IO_NONE)
+		return -EBUSY;
+	/* CAPTURE streams are shared between readers, OUTPUT stays exclusive */
+	if (token != V4L2L_TOKEN_CAPTURE && !(dev->stream_tokens & token))
 		return -EBUSY;
 
 	result = vidioc_reqbufs(file, fh, &reqbuf);
