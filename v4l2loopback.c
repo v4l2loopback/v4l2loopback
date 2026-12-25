@@ -2746,8 +2746,8 @@ static void init_capture_param(struct v4l2_captureparm *capture_param)
 
 static void check_timers(struct v4l2_loopback_device *dev)
 {
-	if (has_output_token(dev->stream_tokens))
-		return;
+	/* Timeout and sustain timers also drive frames while an output stream
+	 * remains open but is not currently producing frames. */
 
 	if (dev->timeout_jiffies > 0 && !timer_pending(&dev->timeout_timer))
 		mod_timer(&dev->timeout_timer, jiffies + dev->timeout_jiffies);
