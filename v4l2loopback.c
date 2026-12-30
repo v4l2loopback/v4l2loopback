@@ -1951,7 +1951,7 @@ static int can_read(struct v4l2_loopback_device *dev,
 	return ret;
 }
 
-static int get_capture_buffer(struct file *file)
+static int get_capture_buffer(struct file *file, struct v4l2_buffer *buf)
 {
 	struct v4l2_loopback_device *dev = v4l2loopback_getdevice(file);
 	struct v4l2_loopback_opener *opener =
@@ -1991,6 +1991,16 @@ static int get_capture_buffer(struct file *file)
 	timeout_happened = dev->timeout_happened && (dev->timeout_jiffies > 0);
 	dev->timeout_happened = 0;
 	index = dev->bufpos2index[pos];
+	if (buf) {
+		*buf = dev->buffers[index].buffer;
+		/* Timestamp repeats only on the capture copy. A producer
+		 * timestamp may use a different clock.
+		 */
+		if ((opener->reread_count || timeout_happened) &&
+		    (buf->flags & V4L2_BUF_FLAG_TIMESTAMP_MASK) ==
+			    V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC)
+			v4l2l_get_timestamp(buf);
+	}
 	if (timeout_happened)
 		get_buffer(&dev->buffers[index]);
 
@@ -2033,10 +2043,9 @@ static int vidioc_dqbuf(struct file *file, void *fh, struct v4l2_buffer *buf)
 
 	switch (type) {
 	case V4L2_BUF_TYPE_VIDEO_CAPTURE:
-		index = get_capture_buffer(file);
+		index = get_capture_buffer(file, buf);
 		if (index < 0)
 			return index;
-		*buf = dev->buffers[index].buffer;
 		unset_flags(buf->flags);
 		break;
 	case V4L2_BUF_TYPE_VIDEO_OUTPUT:
@@ -2487,7 +2496,7 @@ static ssize_t v4l2_loopback_read(struct file *file, char __user *buf,
 	if (result < 0)
 		return result;
 
-	index = get_capture_buffer(file);
+	index = get_capture_buffer(file, NULL);
 	if (index < 0)
 		return index;
 
