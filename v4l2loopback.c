@@ -1959,12 +1959,12 @@ static int get_capture_buffer(struct file *file)
 	int pos, timeout_happened;
 	u32 index;
 
-	if ((file->f_flags & O_NONBLOCK) &&
-	    (dev->write_position <= opener->read_position &&
-	     dev->reread_count <= opener->reread_count &&
-	     !dev->timeout_happened))
-		return -EAGAIN;
-	wait_event_interruptible(dev->read_event, can_read(dev, opener));
+	if (file->f_flags & O_NONBLOCK) {
+		if (!can_read(dev, opener))
+			return -EAGAIN;
+	} else {
+		wait_event_interruptible(dev->read_event, can_read(dev, opener));
+	}
 
 	mutex_lock(&dev->image_mutex);
 	if (!dev->image || dev->used_buffer_count == 0) {
@@ -2746,8 +2746,11 @@ static void init_capture_param(struct v4l2_captureparm *capture_param)
 
 static void check_timers(struct v4l2_loopback_device *dev)
 {
-	/* Timeout and sustain timers also drive frames while an output stream
-	 * remains open but is not currently producing frames. */
+	/* A capture stream can restart timers after the last close, even
+	 * when no output stream owns the device (keep_format). */
+	if (has_output_token(dev->stream_tokens) &&
+	    has_capture_token(dev->stream_tokens))
+		return;
 
 	if (dev->timeout_jiffies > 0 && !timer_pending(&dev->timeout_timer))
 		mod_timer(&dev->timeout_timer, jiffies + dev->timeout_jiffies);
